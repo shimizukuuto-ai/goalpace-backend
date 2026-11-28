@@ -114,7 +114,7 @@ function localeSuffix(locale) {
 // ==========================================================================
 const AI_TIMEOUT_MS = parseInt(process.env.AI_TIMEOUT_MS || '40000', 10);
 
-async function callGroqLlama({ system, userText, locale, jsonMode = true, temperature = 0.2 }) {
+async function callGroqLlama({ system, userText, locale, jsonMode = true, temperature = 0.2, maxRetries = 2, timeoutMs = AI_TIMEOUT_MS }) {
   if (!API_KEY) {
     if (MOCK_MODE) {
       console.warn('[DEV] API_KEY未設定のためモックを返します');
@@ -147,7 +147,6 @@ async function callGroqLlama({ system, userText, locale, jsonMode = true, temper
     headers['X-Title'] = 'ControlCenter';
   }
 
-  const maxRetries = 2;
   let lastError = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -158,7 +157,7 @@ async function callGroqLlama({ system, userText, locale, jsonMode = true, temper
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(AI_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       if (res.ok) {
@@ -799,14 +798,14 @@ app.post('/api/plan', optionalAuth, quotaStd, async (req, res) => {
 【今日の日付】
 ${dateContextLine(targetDate, locale)}
 ${linkedTasks.length > 0 ? '【紐づけたタスクについて】\nユーザーがこの目標に紐づけた自分のタスクがあります。計画の一部として必ず考慮し、同じ内容のタスクを tasks に重複して入れないこと。紐づけたタスクを補う具体的なタスクを中心に組み立てること。\n' : ''}
-${numericMeta ? '【数値目標について】\nこの目標は数値で記録する目標です（numericMeta を参照）。数値目標は1日あたりの量（単位＋1日量。例：「1日3000kcal」「1日36ページ」）を基準に表すこと。期日までの合計量は 1日量×残り日数で導く参考値にすぎず、requiredPace・reasoning・tasks では合計量を目標として提示しないこと。requiredPace は必ずその単位で具体的な量で表すこと（例：「1日36ページ読む」）。numericDailyQuota があるときは requiredPace の1日量をその値に合わせること（例：numericDailyQuota が 3000 なら「1日3000kcal」）。tasks の各タスクにも具体的な量を入れること（例：「36ページ読む」）。numericDirection が "atMost" のときは、その量を超えることを目標にしてはいけない（ノルマとして課さないこと）。numericKind が "record"（値を記録する。例：体重）のときは、1日の行動量ではなく記録する値の変化を基準にペースを考えること。\n' : '【記録のしかたの推定について】\nユーザーは記録のしかたを選んでいません。目標の内容と現状の回答から、最も自然な記録のしかたを決めてください。\n- 毎日やる／やらないだけの目標（例：毎日筋トレする、毎日英語を勉強する）→ numericKind は "binary"（numericMeta は返さない）。\n- 量を積み上げる目標（例：3000kcal食べる、36ページ読む、10000歩歩く）→ numericKind は "accumulate"（numericMeta を返す。numericUnit に単位、numericDailyQuota に1日あたりの量、numericTargetTotal に期日までの合計量）。数値目標は1日あたりの量を基準に表すこと。期日までの合計量は 1日量×残り日数で導く参考値にすぎず、requiredPace・reasoning・tasks では合計量を目標として提示しないこと。\n- 値を記録する目標（例：体重を80kgにする、体脂肪率を下げる）→ numericKind は "record"（numericMeta を返す。numericUnit に単位、numericStartValue に今の値が分かれば入れる）。\n- 向き（numericDirection）は目標の内容から推定すること。増やす・積み上げる目標（例：食べる量を増やす、本を読む、歩く）→ "atLeast"。減らす・控える・やめる目標（例：SNSをやめる、間食を減らす、飲酒を控える）→ "atMost"（numericDailyQuota は1日あたりの量。例：SNSは「1日30分まで」）。\n- 目標の量が読めないときは無理に推定せず、numericMeta を返さないこと（その場合は binary になる）。\n'}
+${numericMeta ? '【数値目標について】\nこの目標は数値で記録する目標です（numericMeta を参照）。数値目標は1日あたりの量（単位＋1日量。例：「1日3000kcal」「1日36ページ」）を基準に表すこと。期日までの合計量は 1日量×残り日数で導く参考値にすぎず、requiredPace・reasoning・tasks では合計量を目標として提示しないこと。requiredPace は必ずその単位で具体的な量で表すこと（例：「1日36ページ読む」）。numericDailyQuota があるときは requiredPace の1日量をその値に合わせること（例：numericDailyQuota が 3000 なら「1日3000kcal」）。tasks の各タスクにも具体的な量を入れること（例：「36ページ読む」）。numericDirection が "atMost" のときは、その量を超えることを目標にしてはいけない（ノルマとして課さないこと）。numericKind が "record"（値を記録する。例：体重）のときは、1日の行動量ではなく記録する値の変化を基準にペースを考えること。\n' : '【記録のしかたの推定について】\nユーザーは記録のしかたを選んでいません。目標の内容と現状の回答から、最も自然な記録のしかたを決めてください。\n- 毎日やる／やらないだけの目標（例：毎日筋トレする、毎日英語を勉強する）→ numericKind は "binary"（numericMeta は返さない）。\n- 量を積み上げる目標（例：3000kcal食べる、36ページ読む、10000歩歩く）→ numericKind は "accumulate"（numericMeta を返す。numericUnit に単位、numericDailyQuota に1日あたりの量、numericTargetTotal に期日までの合計量）。数値目標は1日あたりの量を基準に表すこと。期日までの合計量は 1日量×残り日数で導く参考値にすぎず、requiredPace・reasoning・tasks では合計量を目標として提示しないこと。\n- 値を記録する目標（例：体重を80kgにする、体脂肪率を下げる）→ numericKind は "record"（numericMeta を返す。numericUnit に単位、numericStartValue に今の値、numericTargetTotal に目標の値（例：「62kgから54kg」なら numericStartValue=62・numericTargetTotal=54）を入れる。減らす値なら numericDirection は "atMost"）。\n- 向き（numericDirection）は目標の内容から推定すること。増やす・積み上げる目標（例：食べる量を増やす、本を読む、歩く）→ "atLeast"。減らす・控える・やめる目標（例：SNSをやめる、間食を減らす、飲酒を控える）→ "atMost"（numericDailyQuota は1日あたりの量。例：SNSは「1日30分まで」）。\n- 目標の量が読めないときは無理に推定せず、numericMeta を返さないこと（その場合は binary になる）。\n'}
 必ず以下のJSON形式のみで出力してください：
 {
   "feasibility": "現実的" または "やや厳しい" または "非現実的",
   "reasoning": "達成可能性の根拠・アドバイス（2〜3文）",
   "achievableDate": "現実的に達成可能な日付（YYYY-MM-DD形式。期日が妥当なら期日と同じ）",
   "requiredPace": "1日あたりにこなすべき目安（例: 毎日1時間の学習、平日2時間の開発など）",
-${numericMeta ? '' : '  \"numericMeta": {"numericKind": "accumulate" または "record", "numericUnit": "単位（例：kcal／ページ／kg）", "numericDirection": "atLeast" または "atMost", "numericDailyQuota": 1日あたりの量（数値。accumulate のとき）, "numericTargetTotal": 期日までの合計量（数値。accumulate のとき）, "numericStartValue": 今の値（数値。record のとき、分かれば）}（binary のとき、または量が読めないときはこの項目を出さない）, '}
+${numericMeta ? '' : '  \"numericMeta": {"numericKind": "accumulate" または "record", "numericUnit": "単位（例：kcal／ページ／kg）", "numericDirection": "atLeast" または "atMost", "numericDailyQuota": 1日あたりの量（数値。accumulate のとき）, "numericTargetTotal": 期日までの合計量（数値。accumulate のとき）, "numericStartValue": 今の値（数値。record のとき、分かれば）, ※record のときは numericTargetTotal に目標の値（数値）を入れる}（binary のとき、または量が読めないときはこの項目を出さない）, '}
   "tasks": [
     {
       "week": 1,
@@ -1243,7 +1242,9 @@ Examples:
       : `【目標】: ${goal}`;
     let parsed;
     try {
-      const text = await callGroqLlama({ system, userText, locale });
+      // アプリ側は35秒で打ち切るので、ここも再試行1回・15秒ずつ（合計約32秒）に抑え、
+      // 間に合わなければ標準の形（fallback）を返す。
+      const text = await callGroqLlama({ system, userText, locale, maxRetries: 1, timeoutMs: 15000 });
       parsed = parseJson(text);
     } catch (err) {
       // AIのJSONが壊れていた場合：500にせずフォールバック構造を返す
