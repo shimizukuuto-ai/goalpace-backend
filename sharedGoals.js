@@ -1124,6 +1124,8 @@ function register({ app, db, auth }) {
       }
       slots += memberSlots;
       filled += memberSlots - missed;
+      // 自分の行か（旧ID→正規IDの対応も考える。myMemberId との単純比較だと旧IDのメンバー行で外れるため）。
+      m.isMe = viewerUserId ? cid === canon(String(viewerUserId)) : false;
       m.missedDaysRecent = missed;
       m.consecutiveMissedDays = consecutive;
       if (missed > 0) pressureReasons.push({ userId: cid, displayName: m.displayName, missedDays: missed, consecutiveMissed: consecutive });
