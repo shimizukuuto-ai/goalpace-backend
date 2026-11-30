@@ -360,6 +360,10 @@ function publicizeGoalDetail(detail, viewerUserId) {
     // 新しいアプリが「自分の行」を見分けるための自分の公開ID。
     myMemberId: viewerUserId ? publicMemberId(viewerUserId) : null,
     members: (detail.members || []).map((m) => ({ ...m, userId: pid(m.userId) })),
+    // 連帯責任：グループ到達率の理由（名前付き）も公開IDにする。
+    groupPressure: detail.groupPressure
+      ? { ...detail.groupPressure, reasons: (detail.groupPressure.reasons || []).map((r) => ({ ...r, userId: pid(r.userId) })) }
+      : detail.groupPressure,
     contributions: (detail.contributions || []).map((c) => ({ ...c, userId: pid(c.userId) })),
     stamps: (detail.stamps || []).map((st) => ({ ...st, userId: pid(st.userId), targetUserId: st.targetUserId ? pid(st.targetUserId) : null })),
     tasks: (detail.tasks || []).map((t) => ({
@@ -715,7 +719,7 @@ function register({ app, db, auth }) {
     const goal = g.rows[0];
     const target = Number(goal.target);
     const members = await q(
-      `SELECT user_id, display_name, joined_at FROM shared_goal_members
+      `SELECT user_id, display_name, joined_at, ${jstDateSql('joined_at')} AS joined_date FROM shared_goal_members
        WHERE goal_id = $1 ORDER BY joined_at ASC`,
       [goalId]);
     const contribs = await q(
@@ -1055,6 +1059,88 @@ function register({ app, db, auth }) {
     // （ペース%降順・貢献降順）で並べ直す。
     memberList.sort((a, b) => b.pacePercent - a.pacePercent || b.contribution - a.contribution);
 
+    // ---- 連帯責任：グループ到達率（groupPressure）と今日の済／まだ（doneToday）----
+    // 「記録した日」＝その日（JST）に 貢献（amount>0）・数値の記録・共通タスクの完了 の
+    // どれか1つでもある日。種類（count/time/habit/value）に関係なく同じ定義にする。
+    //
+    // 式（v1）：直近の「終わった日」最大7日（昨日から遡る。今日はまだ終わっていないので入れない）
+    //   枠 = Σ(メンバーごとの対象日数)  … 対象日 = max(参加日, 開始日) 以降の日
+    //   記録した枠 = Σ(メンバーごとの、対象日のうち記録した日数)
+    //   グループ到達率 = round(記録した枠 / 枠 × 100)   （枠が0なら 100）
+    //   メンバー i の影響 = −round(i のサボり日数 / 枠 × 100)
+    //   → 影響の合計 ≒ 100 − グループ到達率（四捨五入の差だけずれる）。
+    //   誰か1人が前日0件だと、その1枠ぶん全員の到達率が下がる。
+    //   consecutiveMissed は昨日から遡った連続サボり日数（「3日連続サボり」の表示用）。
+    // 罰則（キック等）は無い。表示と通知に使うだけ。
+    const activeDaysByUser = {};
+    const markActive = (uid, d) => {
+      if (!d) return;
+      (activeDaysByUser[uid] = activeDaysByUser[uid] || new Set()).add(d);
+    };
+    for (const row of perDay.rows) if (Number(row.amt) > 0) markActive(canon(row.user_id), row.d);
+    for (const v of values.rows) markActive(canon(v.user_id), v.logged_date);
+    try {
+      const recentDone = await q(
+        `SELECT tc.user_id, ${jstDateSql('tc.created_at')} AS d FROM shared_goal_task_completions tc
+           JOIN shared_goal_tasks t ON t.id = tc.task_id
+         WHERE t.goal_id = $1 AND tc.created_at > now() - interval '10 days'`,
+        [goalId]);
+      for (const r of recentDone.rows) markActive(canon(r.user_id), r.d);
+    } catch (_) { /* 完了テーブルが読めなくても詳細は返す */ }
+
+    const PRESSURE_WINDOW_DAYS = 7;
+    const todayDay = parseDay(goal.today);
+    const windowDays = [];
+    if (todayDay) {
+      for (let i = 1; i <= PRESSURE_WINDOW_DAYS; i++) {
+        const d = new Date(todayDay.getFullYear(), todayDay.getMonth(), todayDay.getDate() - i);
+        if (startDay && d < startDay) break;
+        windowDays.push(formatDay(d)); // 昨日→古い順
+      }
+    }
+    const joinedDayByUser = {};
+    for (const m of members.rows) joinedDayByUser[canon(m.user_id)] = dayString(m.joined_date);
+    let slots = 0;
+    let filled = 0;
+    const pressureReasons = [];
+    for (const m of memberList) {
+      const cid = canon(m.userId);
+      const act = activeDaysByUser[cid] || new Set();
+      m.doneToday = act.has(goal.today) || m.todayContribution > 0 || m.valueLoggedToday || m.tasksDoneToday > 0;
+      const joined = joinedDayByUser[cid];
+      let memberSlots = 0;
+      let missed = 0;
+      let consecutive = 0;
+      let streakOpen = true;
+      for (const d of windowDays) {
+        if (joined && d < joined) break; // 参加前の日は数えない（windowDays は新しい順）
+        memberSlots += 1;
+        if (act.has(d)) {
+          streakOpen = false;
+        } else {
+          missed += 1;
+          if (streakOpen) consecutive += 1;
+        }
+      }
+      slots += memberSlots;
+      filled += memberSlots - missed;
+      // 自分の行か（旧ID→正規IDの対応も考える。myMemberId との単純比較だと旧IDのメンバー行で外れるため）。
+      m.isMe = viewerUserId ? cid === canon(String(viewerUserId)) : false;
+      m.missedDaysRecent = missed;
+      m.consecutiveMissedDays = consecutive;
+      if (missed > 0) pressureReasons.push({ userId: cid, displayName: m.displayName, missedDays: missed, consecutiveMissed: consecutive });
+    }
+    const viewerCanon = viewerUserId ? canon(String(viewerUserId)) : null;
+    const groupPressure = {
+      formula: 'v1-recent-logging-rate',
+      windowDays: windowDays.length,
+      rate: slots > 0 ? Math.round((filled / slots) * 100) : 100,
+      reasons: pressureReasons
+        .map((r) => ({ ...r, isMe: viewerCanon != null && r.userId === viewerCanon, deltaPct: -Math.round((r.missedDays / slots) * 100) }))
+        .sort((a, b) => a.deltaPct - b.deltaPct || b.consecutiveMissed - a.consecutiveMissed),
+      doneTodayCount: memberList.filter((m) => m.doneToday).length,
+    };
+
     const totalContribution = memberList.reduce((s, m) => s + m.contribution, 0);
     // V12・D班: 閲覧者（自分）の今日の貢献量。習慣チェックの「今日やった」
     // 表示（済みならボタンを押せない）に使う。未指定なら 0。
@@ -1095,7 +1181,9 @@ function register({ app, db, auth }) {
       myDeclared,
       deadlinePassed: Boolean(endDay && daysBetween(endDay, parseDay(goal.today)) > 0),
       currentValue: latestValueOverall,
-      myCurrentValue: viewerUserId ? (latestValueByUser[String(viewerUserId)] ?? null) : null,
+      // latestValueByUser は正規IDで集計しているので、閲覧者も正規IDに寄せて引く
+      // （旧IDでログインしている端末で「自分の最新値」が null になっていた）。
+      myCurrentValue: viewerUserId ? (latestValueByUser[canon(String(viewerUserId))] ?? null) : null,
       deadline: dayString(goal.deadline),
       startDate: dayString(goal.start_date),
       inviteCode: goal.invite_code,
@@ -1115,6 +1203,8 @@ function register({ app, db, auth }) {
       sharedWinDates,
       lastSharedWinDate: sharedWinDates.length ? sharedWinDates[sharedWinDates.length - 1] : null,
       members: memberList,
+      // 連帯責任：グループ到達率（直近7日の全員の記録率）と、下げた人の理由（名前付き）。
+      groupPressure,
       contributions: contribs.rows.map((c) => ({
         id: String(c.id), userId: c.user_id, amount: Number(c.amount), note: c.note || '',
         date: dayString(c.contributed_date), createdAt: c.created_at,

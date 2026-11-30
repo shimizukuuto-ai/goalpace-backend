@@ -109,6 +109,28 @@ function localeSuffix(locale) {
     : '\n\n重要: 出力するJSON内のテキストはすべて自然で読みやすい日本語にしてください。';
 }
 
+// AIコーチのキャラ（口調）。アプリが req.body.persona で送る（'standard' | 'gentle' | 'obachan'）。
+// 数値・JSON 構造は変えず、ユーザー向けの文章（message など）の口調だけを変える。
+// 未指定・不明な値・'standard' は従来どおり（何も足さない）。古いアプリは送らないので影響なし。
+function resolvePersona(req) {
+  const p = req.body && req.body.persona;
+  return p === 'gentle' || p === 'obachan' ? p : 'standard';
+}
+
+function personaToneSuffix(persona, locale, fields = 'message') {
+  if (persona === 'obachan') {
+    return locale === 'en'
+      ? `\n\nTONE: Write ${fields} as a blunt, loving Southern auntie ('honey', 'sugar'). Always include one concrete number (probability, shortfall). Roast the behavior, never the person; no insults about looks, weight, or identity. End with one small step for today. Do not change any numbers or the JSON structure; only the tone of ${fields}.`
+      : `\n\n【口調】${fields} は大阪の世話焼きなおばちゃんの関西弁で書くこと。『あんた』と呼び、達成確率や不足量など具体的な数字を必ず1つ入れて現実を突きつける。口は悪いが人格は否定せず、最後は必ず今日できる小さな一歩を1つだけ言う。差別・容姿・体重への侮辱は禁止。数値やJSONの構造は変えず、${fields} の口調だけを変えること。`;
+  }
+  if (persona === 'gentle') {
+    return locale === 'en'
+      ? `\n\nTONE: Write ${fields} gently. Never blame or pressure the user. Acknowledge what they did, and suggest just one small, easy step. Do not change any numbers or the JSON structure; only the tone of ${fields}.`
+      : `\n\n【口調】${fields} はやさしく書くこと。責めたり急かしたりせず、できたことを認めてから、今日できる小さな一歩を1つだけそっと提案する。数値やJSONの構造は変えず、${fields} の口調だけを変えること。`;
+  }
+  return '';
+}
+
 // ==========================================================================
 // AI (OpenRouter / Groq / Llama 3) 呼び出し処理
 // ==========================================================================
@@ -899,7 +921,7 @@ updatedTasks は「明日取り組むべきタスク」だけを入れること�
   "achievementProbability": 0.00〜1.00の数値（目標期日までに達成できる確率）,
   "projectedFinishDate": "このペースで進んだ場合の着地予測日（YYYY-MM-DD形式）",
   "currentPacePercent": 0〜130の数値（全体の道のりを100とした場合の現在地）
-}` + localeSuffix(locale);
+}` + localeSuffix(locale) + personaToneSuffix(resolvePersona(req), locale, 'message');
 
     const customTaskList = Array.isArray(project && project.customTasks) ? project.customTasks.filter((t) => typeof t === 'string').slice(0, 30) : [];
     const linkedTaskList = Array.isArray(req.body?.linkedTasks)
@@ -1916,7 +1938,10 @@ app.post('/api/reflection/advice', optionalAuth, quotaStd, async (req, res) => {
   "tomorrow": [{"title": "明日やること", "reason": "理由（短く）"}],
   "encouragement": "鼓舞・励ましの一言（1〜2文）",
   "needsCare": true または false
-}` + localeSuffix(locale);
+}` + localeSuffix(locale) + personaToneSuffix(resolvePersona(req), locale, 'praise / insight / encouragement')
+      + (resolvePersona(req) === 'standard' ? '' : (locale === 'en'
+        ? '\nIf needsCare is true, ignore the tone instruction above and write warmly and gently.'
+        : '\nただし needsCare が true になる場合は上の口調の指示を無視し、やさしく丁寧に書くこと。'));
 
     const userText = `<diary>\n${content}\n</diary>\n気分(1-5): ${mood ?? '未入力'}\n今日完了したタスク: ${JSON.stringify(completedToday)}\n未完了のタスク: ${JSON.stringify(pendingTasks)}\n進行中の目標: ${JSON.stringify(goals)}`;
     const text = await callGroqLlama({ system, userText, locale, temperature: 0.6 });
