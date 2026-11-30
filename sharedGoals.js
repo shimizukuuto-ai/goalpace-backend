@@ -1181,7 +1181,9 @@ function register({ app, db, auth }) {
       myDeclared,
       deadlinePassed: Boolean(endDay && daysBetween(endDay, parseDay(goal.today)) > 0),
       currentValue: latestValueOverall,
-      myCurrentValue: viewerUserId ? (latestValueByUser[String(viewerUserId)] ?? null) : null,
+      // latestValueByUser は正規IDで集計しているので、閲覧者も正規IDに寄せて引く
+      // （旧IDでログインしている端末で「自分の最新値」が null になっていた）。
+      myCurrentValue: viewerUserId ? (latestValueByUser[canon(String(viewerUserId))] ?? null) : null,
       deadline: dayString(goal.deadline),
       startDate: dayString(goal.start_date),
       inviteCode: goal.invite_code,
