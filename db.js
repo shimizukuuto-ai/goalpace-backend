@@ -452,11 +452,16 @@ async function refundUsage(eventId) {
 async function getDeviceUsage(deviceId) {
   const { weekStart, nextReset, weekDate } = await getWeekWindow();
   const { rows } = await pool.query(
-    `SELECT used, bonus_credits,
-            (SELECT MIN(first_seen) FROM device_ai_usage WHERE device_id = $1) AS first_seen
-     FROM device_ai_usage WHERE device_id = $1 AND week_date = $2`,
+    'SELECT used, bonus_credits FROM device_ai_usage WHERE device_id = $1 AND week_date = $2',
     [deviceId, weekDate]
   );
+  // first_seen は今週の行の有無と無関係に、その端末の全行の最小値で読む。
+  // （以前は今週の行が無いと null になり、お試し期間が復活していた）
+  const fs = await pool.query(
+    'SELECT MIN(first_seen) AS first_seen FROM device_ai_usage WHERE device_id = $1',
+    [deviceId]
+  );
+  const firstSeenRaw = fs.rows[0] ? fs.rows[0].first_seen : null;
   const prof = await pool.query(
     'SELECT referral_code, referred_by_device, bonus_credits, purchased_credits, subscription_expires_at FROM device_profiles WHERE device_id = $1',
     [deviceId]
@@ -469,7 +474,7 @@ async function getDeviceUsage(deviceId) {
     referralCode: p ? p.referral_code || null : null,
     referredBy: Boolean(p && p.referred_by_device),
     subscriptionExpiresAt: p && p.subscription_expires_at ? new Date(p.subscription_expires_at).toISOString() : null,
-    firstSeen: rows[0] && rows[0].first_seen ? new Date(rows[0].first_seen).toISOString() : null,
+    firstSeen: firstSeenRaw ? new Date(firstSeenRaw).toISOString() : null,
     weekStart,
     nextReset,
     weekDate,
@@ -544,6 +549,35 @@ async function reserveDeviceUsage(deviceId, cost, weeklyLimit) {
   } finally {
     client.release();
   }
+}
+
+// お試し期間中にその端末が「週の枠」から使った合計（全週分）。
+// お試しは「初回利用から7日間で合計 FREE_TRIAL_WEEKLY_LIMIT 回」なので、
+// first_seen の週（＝最初の行の week_date）以降の used を合算する。
+// used は source='weekly' の消費だけを数える（ボーナス・購入分は別）。
+async function getDeviceTrialUsed(deviceId) {
+  const { rows } = await pool.query(
+    `SELECT COALESCE(SUM(used), 0)::int AS used
+       FROM device_ai_usage
+      WHERE device_id = $1
+        AND week_date >= (
+          SELECT week_date FROM device_ai_usage
+           WHERE device_id = $1 ORDER BY first_seen ASC, week_date ASC LIMIT 1
+        )`,
+    [deviceId]
+  );
+  return rows[0] ? rows[0].used : 0;
+}
+
+// アカウント版：created_at 以降に「週の枠」から使った合計（お試し合計の判定用）
+async function getWeeklySourceUsedSince(userId, since) {
+  const { rows } = await pool.query(
+    `SELECT COALESCE(SUM(cost), 0)::int AS used
+       FROM usage_events
+      WHERE user_id = $1 AND source = 'weekly' AND created_at >= $2`,
+    [userId, since]
+  );
+  return rows[0].used;
 }
 
 // デバイスの予約分を返す（AI失敗時）。refundUsage のデバイス版。
@@ -1590,6 +1624,8 @@ module.exports = {
   reserveUsage,
   refundUsage,
   getDeviceUsage,
+  getDeviceTrialUsed,
+  getWeeklySourceUsedSince,
   reserveDeviceUsage,
   refundDeviceUsage,
   ensureDeviceReferralCode,

@@ -407,6 +407,13 @@ function optionalAuth(req, res, next) {
   return auth.requireAuth(req, res, next);
 }
 
+// お試し中の今週の基本上限。残り = max(0, お試し合計 - お試し中の使用合計)。
+// ただし通常の無料枠（FREE_WEEKLY_LIMIT）より少なくはしない。
+function trialBaseLimit(usedThisWeek, trialUsed) {
+  const trialRemaining = Math.max(0, FREE_TRIAL_WEEKLY_LIMIT - trialUsed);
+  return Math.max(FREE_WEEKLY_LIMIT, usedThisWeek + trialRemaining);
+}
+
 function isPaidUser(user) {
   const subscriptionActive = Boolean(
     user.is_subscribed && user.subscription_expires_at &&
@@ -429,9 +436,11 @@ async function buildUsage(user) {
   const createdAt = fresh?.created_at || user.created_at;
   const trialEndsAt = createdAt ? new Date(new Date(createdAt).getTime() + FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000) : null;
   const inTrial = !paid && Boolean(trialEndsAt) && trialEndsAt.getTime() > Date.now();
+  // お試しは「期間中の合計 FREE_TRIAL_WEEKLY_LIMIT 回」（月曜をまたいでも倍にならない）
+  const trialUsed = inTrial ? await db.getWeeklySourceUsedSince(user.id, new Date(createdAt)) : 0;
   const baseLimit = paid
     ? PAID_WEEKLY_LIMIT
-    : (inTrial ? Math.max(FREE_WEEKLY_LIMIT, FREE_TRIAL_WEEKLY_LIMIT) : FREE_WEEKLY_LIMIT);
+    : (inTrial ? trialBaseLimit(used, trialUsed) : FREE_WEEKLY_LIMIT);
   const weeklyLimit = baseLimit + shareBonus;
   const remainingWeekly = Math.max(0, weeklyLimit - used);
   const bonusCredits = fresh?.bonus_credits || 0;
@@ -509,9 +518,12 @@ async function buildDeviceUsage(deviceId) {
   const firstSeenAt = d.firstSeen ? new Date(d.firstSeen).getTime() : null;
   const trialEndsAt = firstSeenAt ? new Date(firstSeenAt + FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000) : null;
   const inTrial = !paid && (!trialEndsAt || trialEndsAt.getTime() > Date.now());
+  // お試しは「初回利用から7日間で合計 FREE_TRIAL_WEEKLY_LIMIT 回」。
+  // 月曜をまたいでも合計は増えない（以前は週50回扱いで最大~100回使えた）。
+  const trialUsed = inTrial && firstSeenAt ? await db.getDeviceTrialUsed(deviceId) : 0;
   const baseLimit = paid
     ? PAID_WEEKLY_LIMIT
-    : (inTrial ? Math.max(FREE_WEEKLY_LIMIT, FREE_TRIAL_WEEKLY_LIMIT) : FREE_WEEKLY_LIMIT);
+    : (inTrial ? trialBaseLimit(d.used, trialUsed) : FREE_WEEKLY_LIMIT);
   const weeklyLimit = baseLimit + shareBonus; // V12.30: 今日のシェア分だけ上乗せ（今日限り）
   const remainingWeekly = Math.max(0, weeklyLimit - d.used);
   const bonusCredits = d.bonusCredits || 0;
