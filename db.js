@@ -912,7 +912,7 @@ async function getCategoryLeaderboard(fromDate, toDate, categoryName, metric) {
   const { rows } = await pool.query(
     `WITH agg AS (
        SELECT client_user_id,
-              MAX(COALESCE(op.display_name, display_name)) AS name,
+              MAX(COALESCE(op.display_name, dcs.display_name)) AS name,
               MAX(op.avatar_color) AS avatar_color,
               SUM(completed_count)::int AS completed,
               SUM(target_count)::int AS target,
