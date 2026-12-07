@@ -10,7 +10,7 @@ test('promotion, demotion, tier boundaries, ties, small cohorts, zero weeks',()=
  for(const p of [[25,25,15,0,0],[0,0,0,0,0],[30,20,10,0],[]])assert.ok(standings(cohort(p)).every(r=>r.nextTier===1));
  assert.equal(standings(cohort([25,20,15,10,0],4))[0].nextTier,4);
  assert.equal(standings(cohort([25,20,15,10,0],0)).at(-1).nextTier,0);
- assert.equal(rules.dailyMax,25);
+ assert.equal(rules.dailyMax,35);
 });
 test('failed transaction rolls back and releases',async()=>{
  const calls=[];const client={query:async sql=>{calls.push(sql);if(sql.includes('statement_timestamp'))throw Error('fixture');},release:()=>calls.push('release')};
@@ -44,6 +44,31 @@ test('production DB + HTTP integration, device and Apple-account modes',{skip:!p
   assert.equal((await req(url,'growth/checkin',a,'POST',{tasks:3})).myPoints,25);
   assert.equal((await req(url,'growth/checkin',a,'POST',{tasks:1})).myPoints,15);
   const full=await req(url,route,a);assert.equal(full.participants,5);assert.equal(full.myRank,1);assert.equal(full.todayTasks,1);assert.ok(!JSON.stringify(full).includes(a['X-Device-Id']));assert.ok(!JSON.stringify(full).includes(a['X-Growth-Credential']));
+  const day=new Date(Date.now()+9*3600000).toISOString().slice(0,10);
+  const snapshot={day,tasks:2,goalRate:80,logged:true};
+  await req(url,'growth/sync',a,'POST',{...snapshot,goalRate:101},400);
+  assert.equal((await req(url,'growth/sync',a,'POST',snapshot)).myPoints,28);
+  assert.equal((await req(url,'growth/sync',a,'POST',snapshot)).myPoints,28);
+  // V11.1 regression: aggregation must preserve zero rows and isolate each member.
+  assert.equal((await req(url,route,users[1])).myPoints,0);
+  assert.equal((await req(url,'growth/sync',users[1],'POST',{day,tasks:3,goalRate:100,logged:true})).myPoints,35);
+  assert.equal((await req(url,route,a)).myPoints,28);
+  assert.equal((await req(url,route,users[2])).myPoints,0);
+  assert.equal((await req(url,route,users[1])).myRank,1);
+  assert.equal((await req(url,route,a)).myRank,2);
+  // Revising a daily snapshot replaces its points, without duplicating XP.
+  assert.equal((await req(url,'growth/sync',users[1],'POST',{day,tasks:0,goalRate:null,logged:false})).myPoints,0);
+  assert.equal((await req(url,route,a)).myRank,1);
+  const member=(await req(url,route,a)).rows.find(r=>r.isMe);
+  assert.equal((await req(url,'growth/player/'+member.id,users[1])).player.activityPublic,false);
+  await db.pool.query("INSERT INTO online_profiles(user_id,activity_public,routine_public) VALUES($1,true,false) ON CONFLICT(user_id) DO UPDATE SET activity_public=true",[a['X-Device-Id']]);
+  await db.pool.query("CREATE TABLE IF NOT EXISTS activity_events(id BIGSERIAL PRIMARY KEY,owner_user_id TEXT,author_name TEXT,kind TEXT,text TEXT,created_at TIMESTAMPTZ DEFAULT now(),hidden BOOLEAN DEFAULT false)");
+  await db.pool.query("INSERT INTO activity_events(owner_user_id,author_name,kind,text,hidden) VALUES($1,'Fixture','task','Public fixture',false),($1,'Fixture','task','Private fixture',true)",[a['X-Device-Id']]);
+  const profile=(await req(url,'growth/player/'+member.id,users[1])).player;assert.equal(profile.goalRate,80);assert.equal(profile.activity.length,1);assert.equal(profile.activity[0].text,'Public fixture');
+  await db.pool.query("UPDATE online_profiles SET activity_public=false WHERE user_id=$1",[a['X-Device-Id']]);
+  const privateProfile=(await req(url,'growth/player/'+member.id,users[1])).player;assert.equal(privateProfile.activity.length,0);assert.equal(privateProfile.goalRate,null);
+  // Clear only disposable fixture rows to exercise V10 backward-compatible check-in path.
+  await db.pool.query('DELETE FROM growth_v11_auto');
   // Actual existing shared-goal API, valid Apple session, and legacy device identity.
   const {rows:[u]}=await db.pool.query("INSERT INTO users(apple_user_id) VALUES('growth-fixture-v10') RETURNING id");
   const signed={...a,Authorization:'Bearer '+auth.issueSessionToken(u.id)};

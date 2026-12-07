@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const tiers = ['Seed', 'Sprout', 'Bloom', 'Canopy', 'Aurora'];
-const rules = {dailyRecord:10, sharedRecord:10, task:5, dailyTaskLimit:3, dailyMax:25};
+const rules = {dailyRecord:10, sharedRecord:10, task:5, dailyTaskLimit:3, dailyMax:35, goalRateMax:10, automatic:true};
 const schema = `
 CREATE TABLE IF NOT EXISTS growth_v10_members (
  id BIGSERIAL PRIMARY KEY,
@@ -24,6 +24,12 @@ CREATE TABLE IF NOT EXISTS growth_v10_daily (
  task_count INTEGER NOT NULL CHECK(task_count BETWEEN 0 AND 3),
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
  PRIMARY KEY(member_id,day)
+);
+CREATE TABLE IF NOT EXISTS growth_v11_auto (
+ member_id BIGINT NOT NULL REFERENCES growth_v10_members(id) ON DELETE CASCADE,
+ day DATE NOT NULL, task_count INTEGER NOT NULL CHECK(task_count BETWEEN 0 AND 3),
+ goal_rate INTEGER CHECK(goal_rate BETWEEN 0 AND 100), logged BOOLEAN NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(member_id,day)
 );
 CREATE TABLE IF NOT EXISTS growth_v10_history (
  member_id BIGINT NOT NULL REFERENCES growth_v10_members(id) ON DELETE CASCADE,
@@ -70,13 +76,26 @@ async function scores(client,mode,week){
  UNION ALL
  SELECT m.id,d.created_at,NULL::bigint,d.task_count,true FROM members m JOIN growth_v10_daily d ON d.member_id=m.id
  WHERE d.day>=$2::date AND d.day<$2::date+7 AND d.created_at>=m.joined_at
+
+ UNION ALL
+ SELECT m.id,a.created_at,NULL::bigint,a.task_count,a.logged FROM members m JOIN growth_v11_auto a ON a.member_id=m.id
+ WHERE a.day>=$2::date AND a.day<$2::date+7 AND a.created_at>=m.joined_at
  ), daily AS (
  SELECT member_id,(created_at AT TIME ZONE 'Asia/Tokyo')::date AS day,
  ((CASE WHEN bool_or(logged) THEN 10 ELSE 0 END)+least(3,greatest(count(DISTINCT task_id),max(reported)))*5)::int AS points
  FROM events GROUP BY member_id,day
- ) SELECT m.id,m.tier,p.display_name AS name,p.avatar_color AS avatar_color,coalesce(sum(d.points),0)::int AS points
- FROM members m LEFT JOIN daily d ON d.member_id=m.id LEFT JOIN online_profiles p ON p.user_id=m.actor_id
- GROUP BY m.id,m.tier,p.display_name,p.avatar_color`,[mode,week]);
+ ), daily_points AS (
+ SELECT member_id,sum(points)::int AS points FROM daily GROUP BY member_id
+ ), auto_points AS (
+ SELECT a.member_id,sum(floor(coalesce(a.goal_rate,0)/10.0))::int AS points
+ FROM growth_v11_auto a JOIN members m ON m.id=a.member_id
+ WHERE a.day>=$2::date AND a.day<$2::date+7 AND a.created_at>=m.joined_at
+ GROUP BY a.member_id
+ ) SELECT m.id,m.tier,p.display_name AS name,p.avatar_color AS avatar_color,
+ (coalesce(d.points,0)+coalesce(a.points,0))::int AS points
+ FROM members m LEFT JOIN daily_points d ON d.member_id=m.id
+ LEFT JOIN auto_points a ON a.member_id=m.id
+ LEFT JOIN online_profiles p ON p.user_id=m.actor_id`,[mode,week]);
  return rows;
 }
 async function settle(client,mode,currentWeek){
@@ -115,7 +134,25 @@ async function weekly(pool,identity,action='get',value){
    me=result.rows[0];
   }else if(action==='leave'&&me){await client.query('UPDATE growth_v10_members SET active=false WHERE id=$1',[me.id]);me.active=false;}
   else if(action==='delete'&&me){await client.query('DELETE FROM growth_v10_members WHERE id=$1',[me.id]);me=null;}
-  else if(action==='checkin'){
+   else if(action==='sync'){
+   if(!me?.active){await client.query('COMMIT');return empty(clock);}
+   if(value.day===clock.day){
+    await client.query(`INSERT INTO growth_v11_auto(member_id,day,task_count,goal_rate,logged,created_at) VALUES($1,$2,$3,$4,$5,$6)
+     ON CONFLICT(member_id,day) DO UPDATE SET task_count=excluded.task_count,goal_rate=excluded.goal_rate,logged=excluded.logged`,[me.id,clock.day,value.tasks,value.logged?value.goalRate:0,value.logged,clock.now]);
+   }
+  }else if(action==='player'){
+   if(!me?.active)fail(403,'リーグに参加してください。','Join the league first.');
+   const {rows:[target]}=await client.query(`SELECT m.id,m.actor_id,p.routine_public,p.activity_public FROM growth_v10_members m LEFT JOIN online_profiles p ON p.user_id=m.actor_id WHERE m.active AND m.mode=$1 AND m.tier=$2 AND m.week=$3::date AND left(encode(sha256(('growth-public:' || m.id::text)::bytea),'hex'),16)=$4`,[mode,me.tier,clock.week,value]);
+   if(!target)fail(404,'プレイヤーが見つかりません。','Player not found.');
+   let activity=[],routine=null,goalRate=null;
+   if(target.activity_public===true){
+    const {rows:[exists]}=await client.query("SELECT to_regclass('activity_events') IS NOT NULL AS present");
+    if(exists.present){const {rows}=await client.query(`SELECT id::text,kind,text,created_at AS "createdAt" FROM activity_events WHERE owner_user_id=$1 AND hidden=false AND created_at>now()-interval '7 days' ORDER BY created_at DESC,id DESC LIMIT 20`,[target.actor_id]);activity=rows;}
+    const {rows:[a]}=await client.query('SELECT goal_rate FROM growth_v11_auto WHERE member_id=$1 AND day=$2',[target.id,clock.day]);goalRate=a?.goal_rate??null;
+   }
+   if(target.routine_public===true){const {rows:[r]}=await client.query('SELECT charts FROM public_routines WHERE user_id=$1',[target.actor_id]);if(r)routine='p_'+hash('gp-public:'+target.actor_id).slice(0,24);}
+   await client.query('COMMIT');return empty(clock,{player:{activity,routinePublicId:routine,goalRate,activityPublic:target.activity_public===true}});
+  }else if(action==='checkin'){
    if(!me?.active)fail(409,'先にリーグへ参加してください。','Join the league first.');
    await client.query(`INSERT INTO growth_v10_daily(member_id,day,task_count,created_at) VALUES($1,$2,$3,$4)
     ON CONFLICT(member_id,day) DO UPDATE SET task_count=excluded.task_count`,[me.id,clock.day,value,clock.now]);
@@ -126,13 +163,14 @@ async function weekly(pool,identity,action='get',value){
   const rows=cohort.map(m=>({id:hash('growth-public:'+m.id).slice(0,16),name:(typeof m.name==='string'&&m.name.trim()&&!/[\r\n@]|https?:|\d{7,}/i.test(m.name)?m.name.trim().slice(0,40):null)||`Grower ${hash('growth-public:'+m.id).slice(0,5).toUpperCase()}`,avatarColor:m.avatar_color,rank:m.rank,points:m.points,isMe:String(m.id)===String(me.id),zone:m.nextTier>m.tier?'up':m.nextTier<m.tier?'down':'stay'}));
   const mine=rows.find(r=>r.isMe);
   const {rows:[daily]}=await client.query('SELECT task_count FROM growth_v10_daily WHERE member_id=$1 AND day=$2',[me.id,clock.day]);
+  const {rows:[auto]}=await client.query('SELECT task_count,goal_rate,logged FROM growth_v11_auto WHERE member_id=$1 AND day=$2',[me.id,clock.day]);
   const {rows:[last]}=await client.query("SELECT to_char(week,'YYYY-MM-DD') AS week,points,rank,tier,next_tier FROM growth_v10_history WHERE member_id=$1 ORDER BY week DESC LIMIT 1",[me.id]);
   const {rows:[best]}=await client.query('SELECT coalesce(max(points),0)::int AS points FROM growth_v10_history WHERE member_id=$1',[me.id]);
   const promoted=rows.filter(r=>r.zone==='up'),demoted=rows.filter(r=>r.zone==='down');
   await client.query('COMMIT');
   return {...empty(clock),enrolled:true,tier:tiers[me.tier],participants:rows.length,rows,myRank:mine?.rank??null,myPoints:mine?.points??0,
    promotionCutoff:promoted.length?promoted.at(-1).rank:null,demotionCutoff:demoted.length?demoted[0].rank:null,
-   todayLogged:!!daily,todayTasks:daily?.task_count??0,bestPoints:Math.max(best.points,mine?.points??0),
+   todayLogged:auto?auto.logged:!!daily,todayTasks:auto?auto.task_count:daily?.task_count??0,todayGoalRate:auto?.goal_rate??null,bestPoints:Math.max(best.points,mine?.points??0),
    lastWeek:last?{week:last.week,points:last.points,rank:last.rank,tier:tiers[last.tier],nextTier:tiers[last.next_tier]}:null};
  }catch(e){await client.query('ROLLBACK').catch(()=>{});throw e;}finally{client.release();}
 }
@@ -151,10 +189,12 @@ function register({app,db,auth,ensureShared}){
   req.growthIdentity={mode:'device',actorId:raw,credential:req.headers['x-growth-credential']};next();
  }
  app.post('/api/growth/credential',limited,guard,(req,res)=>res.json({credential:crypto.randomBytes(32).toString('hex')}));
- function handle(action){return async(req,res)=>{try{let value;if(action==='checkin'){value=req.body?.tasks;if(!Number.isInteger(value)||value<0||value>3)return res.sendStatus(400);}res.json(await weekly(db.pool,req.growthIdentity,action,value));}catch(e){if(!e.status)console.error('[growth-v10]',e.code||e.message);res.status(e.status||503).json({error:e.status?e.message:'League unavailable',errorEn:e.status?e.message:'League temporarily unavailable.',errorJa:e.ja||'リーグは現在利用できません。'});}};}
+ function handle(action){return async(req,res)=>{try{let value;if(action==='sync'){value=req.body;if(!value||!/^\d{4}-\d{2}-\d{2}$/.test(value.day)||!Number.isInteger(value.tasks)||value.tasks<0||value.tasks>3||typeof value.logged!=='boolean'||!(value.goalRate===null||(Number.isInteger(value.goalRate)&&value.goalRate>=0&&value.goalRate<=100)))return res.sendStatus(400);}if(action==='player'){value=req.params.id;if(!/^[a-f0-9]{16}$/.test(value))return res.sendStatus(400);}if(action==='checkin'){value=req.body?.tasks;if(!Number.isInteger(value)||value<0||value>3)return res.sendStatus(400);}res.json(await weekly(db.pool,req.growthIdentity,action,value));}catch(e){if(!e.status){console.error('[growth-v10]',e.code||e.message);if(process.env.GROWTH_V10_TEST_SOCKET)console.error('[growth-test]',e.message,e.position||'');}res.status(e.status||503).json({error:e.status?e.message:'League unavailable',errorEn:e.status?e.message:'League temporarily unavailable.',errorJa:e.ja||'リーグは現在利用できません。'});}};}
  // Do not mutate a shared closure for participation requests.
  app.get('/api/growth/weekly',guard,identity,limited,handle('get'));
  app.put('/api/growth/weekly',guard,identity,limited,(req,res)=>{if(typeof req.body?.enrolled!=='boolean')return res.sendStatus(400);return handle(req.body.enrolled?'join':'leave')(req,res);});
+ app.post('/api/growth/sync',guard,identity,limited,handle('sync'));
+ app.get('/api/growth/player/:id',guard,identity,limited,handle('player'));
  app.post('/api/growth/checkin',guard,identity,limited,handle('checkin'));
  app.delete('/api/growth/weekly',guard,identity,limited,handle('delete'));
  return api;
