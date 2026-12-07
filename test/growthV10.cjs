@@ -65,8 +65,43 @@ test('production DB + HTTP integration, device and Apple-account modes',{skip:!p
   await db.pool.query("CREATE TABLE IF NOT EXISTS activity_events(id BIGSERIAL PRIMARY KEY,owner_user_id TEXT,author_name TEXT,kind TEXT,text TEXT,created_at TIMESTAMPTZ DEFAULT now(),hidden BOOLEAN DEFAULT false)");
   await db.pool.query("INSERT INTO activity_events(owner_user_id,author_name,kind,text,hidden) VALUES($1,'Fixture','task','Public fixture',false),($1,'Fixture','task','Private fixture',true)",[a['X-Device-Id']]);
   const profile=(await req(url,'growth/player/'+member.id,users[1])).player;assert.equal(profile.goalRate,80);assert.equal(profile.activity.length,1);assert.equal(profile.activity[0].text,'Public fixture');
+  // V12: opt-in paired challenge, private pending progress, duplicate rejection, code rotation, and cheering.
+  const b=users[1], c=users[2];
+  const socialA=(await req(url,route,a)).social, socialB=(await req(url,route,b)).social;
+  assert.match(socialA.code,/^[a-f0-9]{32}$/);assert.notEqual(socialA.code,socialB.code);
+  assert.deepEqual(socialA.earnedTiers,['Seed']);
+  assert.ok(!JSON.stringify(await req(url,route,b)).includes(socialA.code));
+  let invited=await req(url,'growth/social/invite',b,'POST',{code:socialA.code});
+  assert.equal(invited.myPoints,0);assert.equal(invited.social.challenges.length,1);assert.equal(invited.social.challenges[0].partnerDays,null);
+  const challenge=invited.social.challenges[0].id;
+  await req(url,'growth/social/invite',b,'POST',{code:socialA.code},409);
+  await req(url,'growth/social/respond',c,'POST',{id:challenge,status:'accepted'},404);
+  await req(url,'growth/social/respond',b,'POST',{id:challenge,status:'accepted'},409);
+  const incoming=(await req(url,route,a)).social.challenges[0];assert.equal(incoming.outgoing,false);assert.equal(incoming.partnerDays,null);
+  const accepted=await req(url,'growth/social/respond',a,'POST',{id:challenge,status:'accepted'});
+  assert.equal(accepted.myPoints,28);assert.equal(accepted.social.challenges[0].status,'accepted');assert.equal(accepted.social.challenges[0].myDays,1);assert.equal(accepted.social.challenges[0].partnerDays,0);assert.ok(accepted.social.challenges[0].partnerPublicId);
+  await req(url,'growth/sync',b,'POST',{day,tasks:0,goalRate:10,logged:true});
+  assert.equal((await req(url,route,a)).social.challenges[0].partnerDays,1);
+  await db.pool.query('UPDATE growth_v10_members SET tier=1 WHERE actor_id=$1',[b['X-Device-Id']]);
+  assert.equal((await req(url,'growth/player/'+member.id,b)).player.activity.length,1);
+  await req(url,'growth/social/respond',b,'POST',{id:challenge,status:'cancelled'});
+  await req(url,'growth/player/'+member.id,b,'GET',undefined,404);
+  await db.pool.query('UPDATE growth_v10_members SET tier=0 WHERE actor_id=$1',[b['X-Device-Id']]);
+  assert.equal((await req(url,route,a)).social.challenges.length,0);
+  const rotated=(await req(url,'growth/social/rotate',a,'POST',{})).social.code;assert.notEqual(rotated,socialA.code);
+  await req(url,'growth/social/invite',c,'POST',{code:socialA.code},404);
+  await req(url,'growth/social/invite',c,'POST',{id:member.id});
+  const second=(await req(url,route,a)).social.challenges[0];await req(url,'growth/social/respond',a,'POST',{id:second.id,status:'declined'});
+  assert.equal((await req(url,route,c)).social.challenges.length,0);
+  const event=profile.activity[0].id;
+  await req(url,'growth/social/cheer',a,'POST',{id:member.id,event},404);
+  await req(url,'growth/social/cheer',b,'POST',{id:member.id,event});
+  await req(url,'growth/social/cheer',b,'POST',{id:member.id,event});
+  assert.equal((await req(url,route,a)).social.cheers,1);
+  assert.equal((await req(url,'growth/player/'+member.id,b)).player.activity[0].cheered,true);
+  assert.equal((await req(url,route,a)).myPoints,28);
   await db.pool.query("UPDATE online_profiles SET activity_public=false WHERE user_id=$1",[a['X-Device-Id']]);
-  const privateProfile=(await req(url,'growth/player/'+member.id,users[1])).player;assert.equal(privateProfile.activity.length,0);assert.equal(privateProfile.goalRate,null);
+  const privateProfile=(await req(url,'growth/player/'+member.id,users[1])).player;assert.equal(privateProfile.activity.length,0);assert.equal(privateProfile.goalRate,null);assert.equal((await req(url,route,a)).social.cheers,0);await req(url,'growth/social/cheer',c,'POST',{id:member.id,event},404);
   // Clear only disposable fixture rows to exercise V10 backward-compatible check-in path.
   await db.pool.query('DELETE FROM growth_v11_auto');
   // Actual existing shared-goal API, valid Apple session, and legacy device identity.
@@ -80,7 +115,7 @@ test('production DB + HTTP integration, device and Apple-account modes',{skip:!p
   // Real rollover, snapshots and concurrent idempotence, with five participants in one tier.
   await db.pool.query(`UPDATE growth_v10_members SET tier=1, week=week-7,joined_at=((week-7)::timestamp AT TIME ZONE 'Asia/Tokyo') WHERE mode='device'`);
   for(let i=0;i<4;i++)await db.pool.query(`INSERT INTO growth_v10_daily(member_id,day,task_count,created_at) SELECT id,week,$2,(week::timestamp AT TIME ZONE 'Asia/Tokyo')+interval '1 hour' FROM growth_v10_members WHERE actor_id=$1`,[users[i]['X-Device-Id'],3-i]);
-  const results=await Promise.all([req(url,route,a),req(url,route,a)]);assert.equal(results[0].tier,'Bloom');assert.equal(results[0].lastWeek.points,25);assert.deepEqual(results[0].rows,results[1].rows);
+  const results=await Promise.all([req(url,route,a),req(url,route,a)]);assert.equal(results[0].tier,'Bloom');assert.equal(results[0].lastWeek.points,25);assert.deepEqual(results[0].social.earnedTiers,['Seed','Sprout','Bloom']);assert.deepEqual(results[0].rows,results[1].rows);
   assert.equal((await req(url,route,users[4])).tier,'Seed');
   assert.equal((await db.pool.query('SELECT count(*)::int AS n FROM growth_v10_history')).rows[0].n,5);
   assert.equal((await req(url,route,a,'PUT',{enrolled:false})).enrolled,false);
