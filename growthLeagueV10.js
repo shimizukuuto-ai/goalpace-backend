@@ -1,0 +1,162 @@
+'use strict';
+const crypto = require('node:crypto');
+const tiers = ['Seed', 'Sprout', 'Bloom', 'Canopy', 'Aurora'];
+const rules = {dailyRecord:10, sharedRecord:10, task:5, dailyTaskLimit:3, dailyMax:25};
+const schema = `
+CREATE TABLE IF NOT EXISTS growth_v10_members (
+ id BIGSERIAL PRIMARY KEY,
+ mode TEXT NOT NULL CHECK (mode IN ('account','device')),
+ actor_id TEXT NOT NULL,
+ account_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+ credential_hash TEXT,
+ active BOOLEAN NOT NULL DEFAULT TRUE,
+ tier INTEGER NOT NULL DEFAULT 0 CHECK(tier BETWEEN 0 AND 4),
+ week DATE NOT NULL,
+ joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ UNIQUE(mode,actor_id),
+ CHECK ((mode='account' AND account_id IS NOT NULL AND credential_hash IS NULL) OR
+        (mode='device' AND account_id IS NULL AND credential_hash IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS growth_v10_week_idx ON growth_v10_members(mode,week,tier) WHERE active;
+CREATE TABLE IF NOT EXISTS growth_v10_daily (
+ member_id BIGINT NOT NULL REFERENCES growth_v10_members(id) ON DELETE CASCADE,
+ day DATE NOT NULL,
+ task_count INTEGER NOT NULL CHECK(task_count BETWEEN 0 AND 3),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ PRIMARY KEY(member_id,day)
+);
+CREATE TABLE IF NOT EXISTS growth_v10_history (
+ member_id BIGINT NOT NULL REFERENCES growth_v10_members(id) ON DELETE CASCADE,
+ week DATE NOT NULL,
+ tier INTEGER NOT NULL,
+ next_tier INTEGER NOT NULL,
+ points INTEGER NOT NULL,
+ rank INTEGER NOT NULL,
+ PRIMARY KEY(member_id,week)
+);
+CREATE INDEX IF NOT EXISTS growth_v10_contrib_score_idx ON shared_goal_contributions(user_id,created_at);
+CREATE INDEX IF NOT EXISTS growth_v10_tasks_score_idx ON shared_goal_task_completions(user_id,created_at);
+`;
+function standings(members) {
+ const sorted = [...members].sort((a,b)=>b.points-a.points || String(a.id).localeCompare(String(b.id),'en',{numeric:true}));
+ const n=sorted.length, up=n>=5?Math.max(1,Math.round(n*.20)):0, down=n>=5?Math.max(1,Math.round(n*.15)):0;
+ const out=[];
+ for(let start=0;start<n;) {
+  let end=start+1; while(end<n && sorted[end].points===sorted[start].points) end++;
+  const shift=end<=up && sorted[start].points>0?1:start>=n-down && sorted[0].points>0?-1:0;
+  for(const m of sorted.slice(start,end)) out.push({...m,rank:start+1,nextTier:Math.max(0,Math.min(4,m.tier+shift))});
+  start=end;
+ }
+ return out;
+}
+function hash(s){return crypto.createHash('sha256').update(s).digest('hex');}
+function fail(status,ja,en){const e=new Error(en);e.status=status;e.ja=ja;throw e;}
+function validCredential(v){return typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);}
+function clockSQL(){return `SELECT statement_timestamp() AS now,
+ to_char(date_trunc('week',statement_timestamp() AT TIME ZONE 'Asia/Tokyo'),'YYYY-MM-DD') AS week,
+ to_char(statement_timestamp() AT TIME ZONE 'Asia/Tokyo','YYYY-MM-DD') AS day,
+ (date_trunc('week',statement_timestamp() AT TIME ZONE 'Asia/Tokyo')+interval '7 days') AT TIME ZONE 'Asia/Tokyo' AS end`;}
+// Only counts server-timestamped records. Self-reported task counts are capped, not verified achievements.
+async function scores(client,mode,week){
+ const {rows}=await client.query(`WITH members AS (
+ SELECT * FROM growth_v10_members WHERE active AND mode=$1 AND week=$2::date
+ ), events AS (
+ SELECT m.id AS member_id,c.created_at,NULL::bigint AS task_id,0 AS reported,true AS logged
+ FROM members m JOIN shared_goal_contributions c ON c.user_id=m.actor_id AND c.created_at>=m.joined_at
+ WHERE c.created_at>=($2::date::timestamp AT TIME ZONE 'Asia/Tokyo') AND c.created_at<(($2::date+7)::timestamp AT TIME ZONE 'Asia/Tokyo')
+ UNION ALL
+ SELECT m.id,c.created_at,c.task_id,0,false FROM members m JOIN shared_goal_task_completions c ON c.user_id=m.actor_id AND c.created_at>=m.joined_at
+ WHERE c.created_at>=($2::date::timestamp AT TIME ZONE 'Asia/Tokyo') AND c.created_at<(($2::date+7)::timestamp AT TIME ZONE 'Asia/Tokyo')
+ UNION ALL
+ SELECT m.id,d.created_at,NULL::bigint,d.task_count,true FROM members m JOIN growth_v10_daily d ON d.member_id=m.id
+ WHERE d.day>=$2::date AND d.day<$2::date+7 AND d.created_at>=m.joined_at
+ ), daily AS (
+ SELECT member_id,(created_at AT TIME ZONE 'Asia/Tokyo')::date AS day,
+ ((CASE WHEN bool_or(logged) THEN 10 ELSE 0 END)+least(3,greatest(count(DISTINCT task_id),max(reported)))*5)::int AS points
+ FROM events GROUP BY member_id,day
+ ) SELECT m.id,m.tier,p.display_name AS name,p.avatar_color AS avatar_color,coalesce(sum(d.points),0)::int AS points
+ FROM members m LEFT JOIN daily d ON d.member_id=m.id LEFT JOIN online_profiles p ON p.user_id=m.actor_id
+ GROUP BY m.id,m.tier,p.display_name,p.avatar_color`,[mode,week]);
+ return rows;
+}
+async function settle(client,mode,currentWeek){
+ for(;;){
+  const {rows:[oldest]}=await client.query("SELECT to_char(min(week),'YYYY-MM-DD') AS week FROM growth_v10_members WHERE active AND mode=$1 AND week<$2::date",[mode,currentWeek]);
+  if(!oldest.week)return;
+  const members=await scores(client,mode,oldest.week);
+  for(let tier=0;tier<tiers.length;tier++)for(const row of standings(members.filter(m=>m.tier===tier))){
+   await client.query(`INSERT INTO growth_v10_history(member_id,week,tier,next_tier,points,rank) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,[row.id,oldest.week,row.tier,row.nextTier,row.points,row.rank]);
+   await client.query('UPDATE growth_v10_members SET tier=$1,week=$2::date+7 WHERE id=$3',[row.nextTier,oldest.week,row.id]);
+  }
+ }
+}
+function empty(clock,extra={}){return {available:true,enrolled:false,serverTime:clock.now,weekStart:clock.week,weekEnd:clock.end,tier:null,promotionCutoff:null,demotionCutoff:null,participants:0,rows:[],myRank:null,myPoints:null,todayLogged:false,todayTasks:0,bestPoints:0,lastWeek:null,pointsRules:rules,...extra};}
+async function weekly(pool,identity,action='get',value){
+ const client=await pool.connect();
+ try{
+  await client.query('BEGIN');
+  await client.query('SELECT pg_advisory_xact_lock(149583902)');
+  const {rows:[clock]}=await client.query(clockSQL());
+  const {mode,actorId,credential}=identity;
+  if(mode==='account'){
+   const exists=await client.query('SELECT 1 FROM users WHERE id=$1',[actorId]);
+   if(!exists.rowCount)fail(401,'再ログインしてください。','Sign in again.');
+  }
+  let {rows:[me]}=await client.query('SELECT * FROM growth_v10_members WHERE mode=$1 AND actor_id=$2',[mode,actorId]);
+  if(me && mode==='device' && (!validCredential(credential)||me.credential_hash!==hash(credential)))fail(409,'この端末のリーグ認証情報がありません。以前の端末で確認してください。','League credentials are missing or do not match this device.');
+  await settle(client,mode,clock.week);
+  if(me){({rows:[me]}=await client.query('SELECT * FROM growth_v10_members WHERE id=$1',[me.id]));}
+  if(action==='join'){
+   if(mode==='device'&&!validCredential(credential))fail(400,'リーグの認証情報が必要です。','League credentials required.');
+   const result=await client.query(`INSERT INTO growth_v10_members(mode,actor_id,account_id,credential_hash,week,joined_at)
+     VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(mode,actor_id) DO UPDATE SET active=true,
+     joined_at=CASE WHEN growth_v10_members.week=excluded.week THEN growth_v10_members.joined_at ELSE excluded.joined_at END,
+     week=excluded.week RETURNING *`,[mode,actorId,mode==='account'?actorId:null,mode==='device'?hash(credential):null,clock.week,clock.now]);
+   me=result.rows[0];
+  }else if(action==='leave'&&me){await client.query('UPDATE growth_v10_members SET active=false WHERE id=$1',[me.id]);me.active=false;}
+  else if(action==='delete'&&me){await client.query('DELETE FROM growth_v10_members WHERE id=$1',[me.id]);me=null;}
+  else if(action==='checkin'){
+   if(!me?.active)fail(409,'先にリーグへ参加してください。','Join the league first.');
+   await client.query(`INSERT INTO growth_v10_daily(member_id,day,task_count,created_at) VALUES($1,$2,$3,$4)
+    ON CONFLICT(member_id,day) DO UPDATE SET task_count=excluded.task_count`,[me.id,clock.day,value,clock.now]);
+  }
+  if(!me?.active){await client.query('COMMIT');return empty(clock);}
+  const members=await scores(client,mode,clock.week);
+  const cohort=standings(members.filter(m=>m.tier===me.tier));
+  const rows=cohort.map(m=>({id:hash('growth-public:'+m.id).slice(0,16),name:(typeof m.name==='string'&&m.name.trim()&&!/[\r\n@]|https?:|\d{7,}/i.test(m.name)?m.name.trim().slice(0,40):null)||`Grower ${hash('growth-public:'+m.id).slice(0,5).toUpperCase()}`,avatarColor:m.avatar_color,rank:m.rank,points:m.points,isMe:String(m.id)===String(me.id),zone:m.nextTier>m.tier?'up':m.nextTier<m.tier?'down':'stay'}));
+  const mine=rows.find(r=>r.isMe);
+  const {rows:[daily]}=await client.query('SELECT task_count FROM growth_v10_daily WHERE member_id=$1 AND day=$2',[me.id,clock.day]);
+  const {rows:[last]}=await client.query("SELECT to_char(week,'YYYY-MM-DD') AS week,points,rank,tier,next_tier FROM growth_v10_history WHERE member_id=$1 ORDER BY week DESC LIMIT 1",[me.id]);
+  const {rows:[best]}=await client.query('SELECT coalesce(max(points),0)::int AS points FROM growth_v10_history WHERE member_id=$1',[me.id]);
+  const promoted=rows.filter(r=>r.zone==='up'),demoted=rows.filter(r=>r.zone==='down');
+  await client.query('COMMIT');
+  return {...empty(clock),enrolled:true,tier:tiers[me.tier],participants:rows.length,rows,myRank:mine?.rank??null,myPoints:mine?.points??0,
+   promotionCutoff:promoted.length?promoted.at(-1).rank:null,demotionCutoff:demoted.length?demoted[0].rank:null,
+   todayLogged:!!daily,todayTasks:daily?.task_count??0,bestPoints:Math.max(best.points,mine?.points??0),
+   lastWeek:last?{week:last.week,points:last.points,rank:last.rank,tier:tiers[last.tier],nextTier:tiers[last.next_tier]}:null};
+ }catch(e){await client.query('ROLLBACK').catch(()=>{});throw e;}finally{client.release();}
+}
+function register({app,db,auth,ensureShared}){
+ const enabled=process.env.GROWTH_LEAGUE!=='false'&&db.DB_ENABLED;
+ const accountMode=process.env.REQUIRE_AUTH==='true';
+ let ready=false;
+ const api={isReady:()=>ready,async init(){if(!enabled)return;try{await ensureShared();await db.pool.query(schema);ready=true;}catch(e){console.error('[growth-v10] schema unavailable:',e.code||e.message);}}};
+ if(!enabled)return api;
+ const hits=new Map();
+ function limited(req,res,next){const now=Date.now(),key=req.growthIdentity?req.growthIdentity.mode+':'+req.growthIdentity.actorId:'ip:'+String(req.ip||'unknown');let bucket=hits.get(key);if(!bucket||bucket.end<=now)bucket={end:now+60000,n:0};bucket.n++;hits.set(key,bucket);if(hits.size>10000){for(const [k,v] of hits)if(v.end<=now)hits.delete(k);if(hits.size>10000)hits.delete(hits.keys().next().value);}if(bucket.n>120)return res.status(429).json({error:'Try again in a minute.',errorEn:'Try again in a minute.',errorJa:'少し待って再試行してください。'});next();}
+ const guard=(req,res,next)=>{if(!ready)return res.status(503).json({error:'League unavailable',errorJa:'リーグは現在利用できません。',errorEn:'League temporarily unavailable.'});res.set('Cache-Control','no-store');next();};
+ function identity(req,res,next){
+  if(accountMode)return auth.requireAuth(req,res,()=>{if(!Number.isSafeInteger(Number(req.userId))||Number(req.userId)<=0)return res.sendStatus(401);req.growthIdentity={mode:'account',actorId:String(req.userId)};next();});
+  const raw=req.headers['x-device-id'];if(typeof raw!=='string'||!/^[A-Za-z0-9_-]{8,64}$/.test(raw))return res.status(400).json({error:'Device ID required'});
+  req.growthIdentity={mode:'device',actorId:raw,credential:req.headers['x-growth-credential']};next();
+ }
+ app.post('/api/growth/credential',limited,guard,(req,res)=>res.json({credential:crypto.randomBytes(32).toString('hex')}));
+ function handle(action){return async(req,res)=>{try{let value;if(action==='checkin'){value=req.body?.tasks;if(!Number.isInteger(value)||value<0||value>3)return res.sendStatus(400);}res.json(await weekly(db.pool,req.growthIdentity,action,value));}catch(e){if(!e.status)console.error('[growth-v10]',e.code||e.message);res.status(e.status||503).json({error:e.status?e.message:'League unavailable',errorEn:e.status?e.message:'League temporarily unavailable.',errorJa:e.ja||'リーグは現在利用できません。'});}};}
+ // Do not mutate a shared closure for participation requests.
+ app.get('/api/growth/weekly',guard,identity,limited,handle('get'));
+ app.put('/api/growth/weekly',guard,identity,limited,(req,res)=>{if(typeof req.body?.enrolled!=='boolean')return res.sendStatus(400);return handle(req.body.enrolled?'join':'leave')(req,res);});
+ app.post('/api/growth/checkin',guard,identity,limited,handle('checkin'));
+ app.delete('/api/growth/weekly',guard,identity,limited,handle('delete'));
+ return api;
+}
+module.exports={register,weekly,standings,schema,rules};

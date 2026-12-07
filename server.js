@@ -10,11 +10,12 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 require('./community').register({ app, db, auth });
-require('./sharedGoals').register({ app, db, auth }); // Iteration 3: 共有目標（UNVERIFIED — auth.js/iap.js が無いため Render で確認すること）
+const sharedGoalService = require('./sharedGoals').register({ app, db, auth }); // Iteration 3: 共有目標（UNVERIFIED — auth.js/iap.js が無いため Render で確認すること）
 require('./activity').register({ app, db, auth }); // V11: 最近のアクティビティフィード
 // V11: 期限ベースの真のペース%（plannedByToday は pace.ts と同じ定義）。
 const { plannedByToday } = require('./sharedGoals');
 const { screenText } = require('./community');
+const growthLeague = require('./growthLeagueV10').register({ app, db, auth, ensureShared: sharedGoalService.ensure });
 app.use(express.static('public'));
 
 // ==========================================================================
@@ -689,7 +690,7 @@ app.get('/health', (req, res) => {
 // /health とは別物（ヘルスは Render の死活監視用で、機能の有無は分からない）。
 app.get('/api/version', (req, res) => {
   res.status(200).json({
-    version: '7.25.0',
+    version: '7.26.0',
     // V12.18・D班: friendsActivity — 友達のアクティビティ
     // （GET /api/activity/friends。共有目標メンバー＋リーグ仲間の
     // イベント。公開オフの人は出さない）。
@@ -750,7 +751,7 @@ app.get('/api/version', (req, res) => {
     // システムプロンプトにサーバー計算の今日（日本時間）と期日までの残り日数
     // を入れ、AI が「今日」を推測して期間を誤るのを防ぐ。/api/plan は数値目標を
     // 1日あたりの量で表し、向き（atLeast / atMost）を目標内容から推定する。
-    features: { sharedGoals: true, deviceQuota: true, sharedGoalTasks: true, sharedDecks: true, sharedDeckCategories: true, mySharedDecks: true, truePaceLeague: true, activityFeed: true, onlineProfile: true, activityFeedPaging: true, sharedGoalKinds: true, sharedGoalVisibility: true, sharedGoalComments: true, leaderboardMetrics: true, publicSharedGoals: true, sharedGoalKick: true, dailyQuotaRate: true, sharedGoalFinder: true, aiSharedGoalCreation: true, achievementRuleExecution: true, memberWeeklyStats: true, bilingualErrors: true, groupActivityToasts: true, memberTotalStats: true, activityMinutes: true, friendsActivity: true, activityDateBackfill: true, sharedDeckAuthor: true, onboardingSurveys: true, myRank: true, canonicalIdentity: true, identityCleanup: true, memorizedToday: true, memberIdentityMigration: true, tasksTotalToday: true, sharedGoalMode: true, tolerantDateParse: true, routinePublic: true, deviceBilling: true, numericGoals: true, photoCalories: true, aiInfersRecording: true, dateContext: true, dayBasedPlan: true, publicPlayerIds: true, fairLeagueRanking: true },
+    features: { growthLeague: growthLeague.isReady(), growthLeagueV10: growthLeague.isReady(), growthLeagueAccountMode: REQUIRE_AUTH, sharedGoals: true, deviceQuota: true, sharedGoalTasks: true, sharedDecks: true, sharedDeckCategories: true, mySharedDecks: true, truePaceLeague: true, activityFeed: true, onlineProfile: true, activityFeedPaging: true, sharedGoalKinds: true, sharedGoalVisibility: true, sharedGoalComments: true, leaderboardMetrics: true, publicSharedGoals: true, sharedGoalKick: true, dailyQuotaRate: true, sharedGoalFinder: true, aiSharedGoalCreation: true, achievementRuleExecution: true, memberWeeklyStats: true, bilingualErrors: true, groupActivityToasts: true, memberTotalStats: true, activityMinutes: true, friendsActivity: true, activityDateBackfill: true, sharedDeckAuthor: true, onboardingSurveys: true, myRank: true, canonicalIdentity: true, identityCleanup: true, memorizedToday: true, memberIdentityMigration: true, tasksTotalToday: true, sharedGoalMode: true, tolerantDateParse: true, routinePublic: true, deviceBilling: true, numericGoals: true, photoCalories: true, aiInfersRecording: true, dateContext: true, dayBasedPlan: true, publicPlayerIds: true, fairLeagueRanking: true },
   });
 });
 
@@ -760,7 +761,7 @@ app.get('/', (req, res) => {
     status: 'running',
     aiProvider: IS_OPENROUTER ? 'OpenRouter' : (API_KEY ? 'Groq (Llama 3)' : 'unconfigured'),
     model: DEFAULT_MODEL,
-    endpoints: ['/api/questions', '/api/plan', '/api/checkin', '/api/flashcards', '/api/routine/suggest', '/api/shared-goals/suggest-structure', '/api/reflection/advice', '/api/discover/generate', '/api/usage', '/api/version', '/api/shared-decks', '/api/shared-decks/categories', '/api/shared-decks/mine', '/api/leaderboard', '/api/leaderboard/sync-pace', '/api/league/weekly', '/api/online/profile', '/api/online/routine', '/api/activity', '/api/activity/feed', '/api/activity/friends', '/api/shared-goals/public', '/api/shared-goals/:id/join-public', '/api/shared-goals/:id/kick', '/api/shared-goals/kicked', '/api/shared-goals/updates', '/api/shared-goals/:id/comments', '/api/shared-goals/:id/declare', '/api/shared-goals/:id/deadline-result', '/api/shared-goals/:id/members/:userId/activity', '/api/onboarding-survey', '/api/admin/onboarding-surveys', '/api/iap/verify-consumable', '/health']
+    endpoints: ['/api/questions', '/api/plan', '/api/checkin', '/api/flashcards', '/api/routine/suggest', '/api/shared-goals/suggest-structure', '/api/reflection/advice', '/api/discover/generate', '/api/usage', '/api/version', '/api/shared-decks', '/api/shared-decks/categories', '/api/shared-decks/mine', '/api/leaderboard', '/api/leaderboard/sync-pace', '/api/league/weekly', '/api/growth/weekly', '/api/growth/checkin', '/api/online/profile', '/api/online/routine', '/api/activity', '/api/activity/feed', '/api/activity/friends', '/api/shared-goals/public', '/api/shared-goals/:id/join-public', '/api/shared-goals/:id/kick', '/api/shared-goals/kicked', '/api/shared-goals/updates', '/api/shared-goals/:id/comments', '/api/shared-goals/:id/declare', '/api/shared-goals/:id/deadline-result', '/api/shared-goals/:id/members/:userId/activity', '/api/onboarding-survey', '/api/admin/onboarding-surveys', '/api/iap/verify-consumable', '/health']
   });
 });
 
@@ -2365,6 +2366,7 @@ if (REQUIRE_AUTH && (!process.env.SESSION_JWT_SECRET || !process.env.APPLE_BUNDL
 }
 
 db.initDb()
+  .then(() => growthLeague.init())
   .then(() => {
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`GoalPace + ControlCenter Unified Server running on port ${PORT}`);

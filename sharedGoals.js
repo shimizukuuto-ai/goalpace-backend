@@ -222,8 +222,6 @@ CREATE TABLE IF NOT EXISTS identity_aliases (
 -- セッションタイムゾーン（UTC）で決まるため、新規行の日付がユーザーの
 -- 今日とずれる。既存行の値は変えない（新規行だけ JST になる）。
 ALTER TABLE shared_goals ALTER COLUMN start_date SET DEFAULT ((now() AT TIME ZONE 'Asia/Tokyo')::date);
-ALTER TABLE shared_goal_contributions ALTER COLUMN contributed_date SET DEFAULT ((now() AT TIME ZONE 'Asia/Tokyo')::date);
-ALTER TABLE shared_goal_task_completions ALTER COLUMN completed_date SET DEFAULT ((now() AT TIME ZONE 'Asia/Tokyo')::date);
 CREATE TABLE IF NOT EXISTS shared_goal_contributions (
   id BIGSERIAL PRIMARY KEY,
   goal_id BIGINT NOT NULL REFERENCES shared_goals(id) ON DELETE CASCADE,
@@ -233,6 +231,7 @@ CREATE TABLE IF NOT EXISTS shared_goal_contributions (
   contributed_date DATE NOT NULL DEFAULT CURRENT_DATE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE shared_goal_contributions ALTER COLUMN contributed_date SET DEFAULT ((now() AT TIME ZONE 'Asia/Tokyo')::date);
 CREATE INDEX IF NOT EXISTS idx_shared_goal_contrib ON shared_goal_contributions (goal_id, user_id, contributed_date);
 -- V12.6・C班: 数値タイプの現在値の記録。1回の記録で1行（上書きしない。
 --   最新の1件が現在値で、履歴も残る）。contributions とは別物で、
@@ -279,6 +278,7 @@ CREATE TABLE IF NOT EXISTS shared_goal_task_completions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (task_id, user_id, completed_date)
 );
+ALTER TABLE shared_goal_task_completions ALTER COLUMN completed_date SET DEFAULT ((now() AT TIME ZONE 'Asia/Tokyo')::date);
 CREATE INDEX IF NOT EXISTS idx_shared_goal_task_done ON shared_goal_task_completions (task_id, completed_date);
 -- V12.2・A班: 共有目標のコメント。メンバー同士のやり取り用。
 --   表示名・アイコンドットは投稿時のスナップショット（rank_comments の
@@ -2113,6 +2113,7 @@ function register({ app, db, auth }) {
     detail.isOwner = true;
     res.json({ goal: detail });
   }));
+  return { ensure };
 }
 
 module.exports = { register, parseDay, daysBetween, plannedByToday, formatDay };
