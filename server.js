@@ -56,6 +56,24 @@ const PAID_WEEKLY_LIMIT = parseInt(process.env.PAID_WEEKLY_LIMIT || '300', 10);
 const FREE_TRIAL_DAYS = parseInt(process.env.FREE_TRIAL_DAYS || '7', 10);
 const FREE_TRIAL_WEEKLY_LIMIT = parseInt(process.env.FREE_TRIAL_WEEKLY_LIMIT || '50', 10);
 const SHARE_BONUS_AMOUNT = parseInt(process.env.SHARE_BONUS_AMOUNT || '10', 10);
+// V12.31: シェア特典は週 SHARE_BONUS_WEEKLY_MAX 回まで（既定1回）。付与分は bonus_credits（消えない）。
+const SHARE_BONUS_WEEKLY_MAX = parseInt(process.env.SHARE_BONUS_WEEKLY_MAX || '1', 10);
+
+// シェア特典の表示用フィールド（/api/usage と AI 応答の両方）。
+// shareAvailable が新しい正しいフラグ（今週まだ受け取れる）。旧アプリは
+// shareClaimedToday を見てボタンや案内を止めるため、「今週は受け取れない」
+// ときに true を返す（旧アプリでも週1回の上限どおりに見える）。
+function shareUsageFields(status) {
+  const available = status.claimsThisWeek < SHARE_BONUS_WEEKLY_MAX;
+  return {
+    shareBonusAmount: SHARE_BONUS_AMOUNT,
+    shareWeeklyMax: SHARE_BONUS_WEEKLY_MAX,
+    shareClaimsThisWeek: status.claimsThisWeek,
+    shareAvailable: available,
+    shareClaimedToday: !available,
+    shareClaimedThisWeek: !available,
+  };
+}
 const REFERRAL_FRIEND_BONUS = parseInt(process.env.REFERRAL_FRIEND_BONUS || '10', 10);
 const REFERRAL_OWNER_BONUS = parseInt(process.env.REFERRAL_OWNER_BONUS || '10', 10);
 const REFERRAL_OWNER_MAX = parseInt(process.env.REFERRAL_OWNER_MAX || '5', 10);
@@ -426,10 +444,10 @@ function isPaidUser(user) {
 // アプリに見せる利用状況。/api/usage と AI応答ヘッダーの両方で使う。
 async function buildUsage(user) {
   const paid = isPaidUser(user);
-  const [window, used, shareBonus, fresh, referralCount] = await Promise.all([
+  const [window, used, shareStatus, fresh, referralCount] = await Promise.all([
     db.getWeekWindow(),
     db.getWeeklyUsed(user.id),
-    db.getShareBonusToday(user.id),
+    db.getUserShareStatus(user.id),
     db.getUserById(user.id),
     db.countReferrals(user.id),
   ]);
@@ -442,7 +460,8 @@ async function buildUsage(user) {
   const baseLimit = paid
     ? PAID_WEEKLY_LIMIT
     : (inTrial ? trialBaseLimit(used, trialUsed) : FREE_WEEKLY_LIMIT);
-  const weeklyLimit = baseLimit + shareBonus;
+  // 旧方式（その日だけ上乗せ）で今日受け取った分だけ互換で足す。新方式は bonusCredits に入る。
+  const weeklyLimit = baseLimit + shareStatus.legacyToday;
   const remainingWeekly = Math.max(0, weeklyLimit - used);
   const bonusCredits = fresh?.bonus_credits || 0;
   return {
@@ -457,12 +476,7 @@ async function buildUsage(user) {
     purchasedCredits: 0, // V12.30: 購入分はデバイス単位のみ。アカウント枠には無い。
     remaining: remainingWeekly + bonusCredits,
     resetsAt: window.nextReset,
-    shareBonusAmount: SHARE_BONUS_AMOUNT,
-    // V12・E班【10】：シェア特典は1日1回。shareClaimedToday が正しいフラグ。
-    // shareClaimedThisWeek は旧クライアント互換の別名（同じ値。旧アプリは
-    // 「今週受け取り済み」と読むが、明日には false に戻るため安全）。
-    shareClaimedToday: shareBonus > 0,
-    shareClaimedThisWeek: shareBonus > 0,
+    ...shareUsageFields(shareStatus),
     referralBonus: { friend: REFERRAL_FRIEND_BONUS, owner: REFERRAL_OWNER_BONUS, ownerMax: REFERRAL_OWNER_MAX },
     referralCount,
     referredBy: Boolean(fresh?.referred_by),
@@ -510,7 +524,7 @@ function resolveDeviceId(req) {
 // （trialEndsAt は初回利用時に first_seen+7日で確定する）。
 async function buildDeviceUsage(deviceId) {
   const d = await db.getDeviceUsage(deviceId);
-  const shareBonus = await db.getDeviceShareBonusToday(deviceId);
+  const shareStatus = await db.getDeviceShareStatus(deviceId);
   const referralCount = await db.countDeviceReferrals(deviceId);
   const subscriptionActive = Boolean(
     d.subscriptionExpiresAt && new Date(d.subscriptionExpiresAt).getTime() > Date.now()
@@ -525,7 +539,8 @@ async function buildDeviceUsage(deviceId) {
   const baseLimit = paid
     ? PAID_WEEKLY_LIMIT
     : (inTrial ? trialBaseLimit(d.used, trialUsed) : FREE_WEEKLY_LIMIT);
-  const weeklyLimit = baseLimit + shareBonus; // V12.30: 今日のシェア分だけ上乗せ（今日限り）
+  // V12.31: 旧方式（今日だけ上乗せ）で今日受け取った分だけ互換で足す。新方式は bonusCredits に入る。
+  const weeklyLimit = baseLimit + shareStatus.legacyToday;
   const remainingWeekly = Math.max(0, weeklyLimit - d.used);
   const bonusCredits = d.bonusCredits || 0;
   const purchasedCredits = d.purchasedCredits || 0;
@@ -541,9 +556,7 @@ async function buildDeviceUsage(deviceId) {
     purchasedCredits,
     remaining: remainingWeekly + bonusCredits + purchasedCredits,
     resetsAt: d.nextReset,
-    shareBonusAmount: SHARE_BONUS_AMOUNT,
-    shareClaimedToday: shareBonus > 0,
-    shareClaimedThisWeek: shareBonus > 0,
+    ...shareUsageFields(shareStatus),
     referralBonus: { friend: REFERRAL_FRIEND_BONUS, owner: REFERRAL_OWNER_BONUS, ownerMax: REFERRAL_OWNER_MAX },
     referralCount,
     referredBy: Boolean(d.referredBy),
@@ -751,7 +764,7 @@ app.get('/api/version', (req, res) => {
     // システムプロンプトにサーバー計算の今日（日本時間）と期日までの残り日数
     // を入れ、AI が「今日」を推測して期間を誤るのを防ぐ。/api/plan は数値目標を
     // 1日あたりの量で表し、向き（atLeast / atMost）を目標内容から推定する。
-    features: { growthLeague: growthLeague.isReady(), growthLeagueV10: growthLeague.isReady(), growthLeagueV11: growthLeague.isReady(), growthLeagueV12: growthLeague.isReady(), growthLeagueAccountMode: REQUIRE_AUTH, sharedGoals: true, deviceQuota: true, sharedGoalTasks: true, sharedDecks: true, sharedDeckCategories: true, mySharedDecks: true, truePaceLeague: true, activityFeed: true, onlineProfile: true, activityFeedPaging: true, sharedGoalKinds: true, sharedGoalVisibility: true, sharedGoalComments: true, leaderboardMetrics: true, publicSharedGoals: true, sharedGoalKick: true, dailyQuotaRate: true, sharedGoalFinder: true, aiSharedGoalCreation: true, achievementRuleExecution: true, memberWeeklyStats: true, bilingualErrors: true, groupActivityToasts: true, memberTotalStats: true, activityMinutes: true, friendsActivity: true, activityDateBackfill: true, sharedDeckAuthor: true, onboardingSurveys: true, myRank: true, canonicalIdentity: true, identityCleanup: true, memorizedToday: true, memberIdentityMigration: true, tasksTotalToday: true, sharedGoalMode: true, tolerantDateParse: true, routinePublic: true, deviceBilling: true, numericGoals: true, photoCalories: true, aiInfersRecording: true, dateContext: true, dayBasedPlan: true, publicPlayerIds: true, fairLeagueRanking: true },
+    features: { growthLeague: growthLeague.isReady(), growthLeagueV10: growthLeague.isReady(), growthLeagueV11: growthLeague.isReady(), growthLeagueV12: growthLeague.isReady(), growthLeagueAccountMode: REQUIRE_AUTH, sharedGoals: true, deviceQuota: true, sharedGoalTasks: true, sharedDecks: true, sharedDeckCategories: true, mySharedDecks: true, truePaceLeague: true, activityFeed: true, onlineProfile: true, activityFeedPaging: true, sharedGoalKinds: true, sharedGoalVisibility: true, sharedGoalComments: true, leaderboardMetrics: true, publicSharedGoals: true, sharedGoalKick: true, dailyQuotaRate: true, shareBonusWeekly: true, sharedGoalFinder: true, aiSharedGoalCreation: true, achievementRuleExecution: true, memberWeeklyStats: true, bilingualErrors: true, groupActivityToasts: true, memberTotalStats: true, activityMinutes: true, friendsActivity: true, activityDateBackfill: true, sharedDeckAuthor: true, onboardingSurveys: true, myRank: true, canonicalIdentity: true, identityCleanup: true, memorizedToday: true, memberIdentityMigration: true, tasksTotalToday: true, sharedGoalMode: true, tolerantDateParse: true, routinePublic: true, deviceBilling: true, numericGoals: true, photoCalories: true, aiInfersRecording: true, dateContext: true, dayBasedPlan: true, publicPlayerIds: true, fairLeagueRanking: true },
   });
 });
 
@@ -2093,7 +2106,7 @@ app.get('/api/usage', async (req, res) => {
   }
 });
 
-// シェア特典: 今日分(+SHARE_BONUS_AMOUNT)。1人・1日1回（V12・E班【10】で週1回から変更）。
+// シェア特典: +SHARE_BONUS_AMOUNT を bonus_credits（消えない）に加算。週 SHARE_BONUS_WEEKLY_MAX 回まで（V12.31）。
 // 日付キーは JST・DBの時計（db.grantShareBonusToday）。アプリ側はシェア画面が
 // 実際に完了したときだけ呼ぶ。
 // V12.30: 認証オフ時はデバイス単位で付与する（X-Device-Id。サインイン不要）。
@@ -2106,13 +2119,13 @@ app.post('/api/share/claim', async (req, res) => {
     if (!REQUIRE_AUTH) {
       const deviceId = resolveDeviceId(req);
       if (!deviceId) return res.status(400).json({ error: 'X-Device-Id header is required', errorJa: 'X-Device-Idヘッダーが必要です。', errorEn: 'X-Device-Id header is required' });
-      const granted = await db.grantDeviceShareBonusToday(deviceId, SHARE_BONUS_AMOUNT);
+      const granted = await db.grantDeviceShareBonusWeekly(deviceId, SHARE_BONUS_AMOUNT, SHARE_BONUS_WEEKLY_MAX);
       const usage = await buildDeviceUsage(deviceId);
       usage.referralCode = await db.ensureDeviceReferralCode(deviceId);
       return res.json({ granted, amount: granted ? SHARE_BONUS_AMOUNT : 0, usage });
     }
     return auth.requireAuth(req, res, async () => {
-      const granted = await db.grantShareBonusToday(req.userId, SHARE_BONUS_AMOUNT);
+      const granted = await db.grantUserShareBonusWeekly(req.userId, SHARE_BONUS_AMOUNT, SHARE_BONUS_WEEKLY_MAX);
       const user = await db.getUserById(req.userId);
       res.json({ granted, amount: granted ? SHARE_BONUS_AMOUNT : 0, usage: await buildUsage(user) });
     });

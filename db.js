@@ -189,6 +189,11 @@ async function initDb() {
       PRIMARY KEY (device_id, bonus_date)
     );
   `);
+  // V12.31: シェア特典を「消えない +N（bonus_credits）を週1回まで」に変更。
+  // credited=true の行は bonus_credits に加算済み。false は旧方式（その日の
+  // 週上限に上乗せ・翌日に消える）で、移行日の当日分だけ互換のため数える。
+  await pool.query(`ALTER TABLE device_share_bonuses ADD COLUMN IF NOT EXISTS credited BOOLEAN NOT NULL DEFAULT false;`);
+  await pool.query(`ALTER TABLE share_bonuses ADD COLUMN IF NOT EXISTS credited BOOLEAN NOT NULL DEFAULT false;`);
   // V12.30: 消耗品の二重付与防止。originalTransactionId を主キーにし、
   // 同じ Apple 取引での再送・再検証では購入分を加算しない。
   await pool.query(`
@@ -650,6 +655,77 @@ async function grantDeviceShareBonusToday(deviceId, amount) {
     [deviceId, today, amount]
   );
   return rowCount > 0;
+}
+
+// ---- V12.31: シェア特典（週 N 回まで・消えないボーナス残高に加算） ----
+// 照会：今日の旧方式の上乗せ分と、今週（getWeekWindow の週・JST）の受け取り回数。
+// 今週の回数は「加算済みの行」＋「今日の旧方式の行」を数える（旧方式は翌日に
+// 消えたため、過去日の旧方式の行で今週の新しい特典を止めない）。
+async function shareStatusFor(table, keyCol, key) {
+  const [{ weekDate }, today] = await Promise.all([getWeekWindow(), getTodayDateJST()]);
+  const { rows } = await pool.query(
+    `SELECT
+       COALESCE(SUM(amount) FILTER (WHERE bonus_date = $3 AND NOT credited), 0)::int AS legacy_today,
+       COUNT(*) FILTER (WHERE bonus_date >= $2 AND (credited OR bonus_date = $3))::int AS claims_this_week
+     FROM ${table} WHERE ${keyCol} = $1`,
+    [key, weekDate, today]
+  );
+  return { legacyToday: rows[0].legacy_today, claimsThisWeek: rows[0].claims_this_week };
+}
+
+async function getDeviceShareStatus(deviceId) {
+  return shareStatusFor('device_share_bonuses', 'device_id', deviceId);
+}
+
+async function getUserShareStatus(userId) {
+  return shareStatusFor('share_bonuses', 'user_id', userId);
+}
+
+// 付与：端末行をロックして同時リクエストを直列化し、今週の回数が weeklyMax
+// 未満のときだけ行を入れて bonus_credits に加算する（同じ日の2回目は主キーで弾く）。
+// 付与できたら true。端末の時計は使わない（DB の now() と JST）。
+async function grantShareBonusCredits({ table, keyCol, key, profileTable, profileKeyCol, amount, weeklyMax }) {
+  const [{ weekDate }, today] = await Promise.all([getWeekWindow(), getTodayDateJST()]);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (profileTable === 'device_profiles') {
+      await client.query('INSERT INTO device_profiles (device_id) VALUES ($1) ON CONFLICT (device_id) DO NOTHING', [key]);
+    }
+    const owner = await client.query(`SELECT 1 FROM ${profileTable} WHERE ${profileKeyCol} = $1 FOR UPDATE`, [key]);
+    if (!owner.rows[0]) { await client.query('ROLLBACK'); return false; }
+    const cnt = await client.query(
+      `SELECT COUNT(*)::int AS n FROM ${table}
+       WHERE ${keyCol} = $1 AND bonus_date >= $2 AND (credited OR bonus_date = $3)`,
+      [key, weekDate, today]
+    );
+    if (cnt.rows[0].n >= weeklyMax) { await client.query('ROLLBACK'); return false; }
+    const ins = await client.query(
+      `INSERT INTO ${table} (${keyCol}, bonus_date, amount, credited) VALUES ($1, $2, $3, true)
+       ON CONFLICT (${keyCol}, bonus_date) DO NOTHING`,
+      [key, today, amount]
+    );
+    if (ins.rowCount === 0) { await client.query('ROLLBACK'); return false; }
+    const upd = profileTable === 'device_profiles'
+      ? 'UPDATE device_profiles SET bonus_credits = bonus_credits + $2, updated_at = now() WHERE device_id = $1'
+      : 'UPDATE users SET bonus_credits = bonus_credits + $2 WHERE id = $1';
+    await client.query(upd, [key, amount]);
+    await client.query('COMMIT');
+    return true;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function grantDeviceShareBonusWeekly(deviceId, amount, weeklyMax) {
+  return grantShareBonusCredits({ table: 'device_share_bonuses', keyCol: 'device_id', key: deviceId, profileTable: 'device_profiles', profileKeyCol: 'device_id', amount, weeklyMax });
+}
+
+async function grantUserShareBonusWeekly(userId, amount, weeklyMax) {
+  return grantShareBonusCredits({ table: 'share_bonuses', keyCol: 'user_id', key: userId, profileTable: 'users', profileKeyCol: 'id', amount, weeklyMax });
 }
 
 // 端末同士の招待コード利用。友達（redeemer）と持ち主の両方にボーナスを
@@ -1630,6 +1706,10 @@ module.exports = {
   refundDeviceUsage,
   ensureDeviceReferralCode,
   getDeviceShareBonusToday,
+  getDeviceShareStatus,
+  getUserShareStatus,
+  grantDeviceShareBonusWeekly,
+  grantUserShareBonusWeekly,
   grantDeviceShareBonusToday,
   redeemDeviceReferral,
   countDeviceReferrals,
